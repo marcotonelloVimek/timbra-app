@@ -1918,10 +1918,12 @@ def render_resoconto_commesse(df, key_prefix, area=None):
 
     st.markdown("---")
     st.write("#### Per fase (ore stimate vs ore effettive)")
+    st.caption("Le ore effettive sono tutte quelle timbrate sulla fase, dall'inizio della commessa: le ore stimate sono un totale per fase, "
+               "quindi vanno confrontate con tutto il lavoro svolto e non solo con le date scelte sopra (valgono per 'Per dipendente').")
     commessa_filtro, nomi_filtrati_fase = selettore_commessa_filtrato(
         f"{key_prefix}_fase", key_commessa=f"{key_prefix}_commessa_filtro", etichetta="Commessa",
         opzioni_extra=("Tutte le commesse",), restituisci_nomi=True)
-    produttivita_dettaglio, filtrata_fase = produttivita_commesse_filtrata(df, inizio, fine, area, commessa_filtro, nomi_filtrati_fase)
+    produttivita_dettaglio, filtrata_fase = produttivita_commesse_filtrata(df, datetime.date.min, datetime.date.max, area, commessa_filtro, nomi_filtrati_fase)
     if produttivita_dettaglio.empty:
         if filtrata_fase:
             st.info("Nessuna fase da mostrare per le commesse che corrispondono ai filtri.")
@@ -3667,44 +3669,64 @@ def get_storico_attivita_commessa(commessa, df):
     """Traccia cronologica di 'chi ha fatto cosa' su una commessa: ogni sessione di
     lavoro su una fase (Inizio fase -> Fine fase), con dipendente, reparto, giorno,
     orario di inizio/fine e durata. Usa le timbrature già caricate (df) invece di
-    interrogare di nuovo il database. Una fase avviata ma non ancora chiusa compare
-    comunque, con Fine/Ore vuoti, per non nascondere il lavoro in corso."""
-    colonne = ["Dipendente", "Area", "Fase", "Data", "Inizio", "Fine", "Ore"]
+    interrogare di nuovo il database.
+    Una Fine fase dimenticata non lascia la sessione 'in corso' per sempre: come nei costi
+    (vedi _sessioni_fase_con_fallback_dettaglio) la sessione si chiude all'Uscita di quel giorno,
+    anche se è stata aggiunta dopo con una correzione approvata, oppure a fine giornata se non c'è
+    nemmeno quella; la colonna Nota lo dice. Resta '(in corso)' solo la fase aperta da poco."""
+    colonne = ["Dipendente", "Area", "Fase", "Data", "Inizio", "Fine", "Ore", "Nota"]
     if not commessa or df is None or df.empty:
         return pd.DataFrame(columns=colonne)
     dfn = normalize_datetime(df)
-    indice_pause = IndicePauseFasi(dfn)  # prima di restringere alle sole righe fase
+    indice_pause = IndicePauseFasi(dfn)  # prima di restringere alle sole righe fase (contiene anche le Uscite)
     dfn = dfn[(dfn["Commessa"] == commessa) & (dfn["Azione"].isin(["Inizio fase", "Fine fase"]))]
     if dfn.empty:
         return pd.DataFrame(columns=colonne)
     mappa_aree = get_users_area_map()
+    mappa_orario_fine = get_users_orario_fine_map()
+    ora_attuale = get_current_datetime()
     righe = []
-    for (dip, data_lavoro, fase), gruppo in dfn.groupby(["Dipendente", "Data", "Fase"]):
-        gruppo = gruppo.sort_values("Timestamp")
-        coda_inizio = []
-        for _, riga in gruppo.iterrows():
+
+    def _riga(dip, fase, inizio_ts, fine_ts, nota=""):
+        ore = None
+        if fine_ts is not None and fine_ts > inizio_ts:
+            ore = round(indice_pause.ore_nette(dip, inizio_ts, fine_ts), 2)
+        righe.append({
+            "Dipendente": dip, "Area": mappa_aree.get(dip, "Unknown"), "Fase": fase, "Data": inizio_ts.date(),
+            "Inizio": inizio_ts.strftime("%H:%M"),
+            "Fine": fine_ts.strftime("%H:%M") if fine_ts is not None else "(in corso)",
+            "Ore": ore, "Nota": nota})
+
+    def _chiudi_automatico(dip, fase, inizio_ts):
+        fine_ts = _chiudi_timestamp_con_fallback(inizio_ts, None, dip, mappa_orario_fine, indice_pause)
+        uscita = indice_pause.uscita_dopo(dip, inizio_ts)
+        nota = "Fine fase dimenticata: chiusa all'uscita" if uscita is not None else "Fine fase dimenticata: chiusa a fine giornata"
+        _riga(dip, fase, inizio_ts, fine_ts if fine_ts > inizio_ts else None, nota)
+
+    for (dip, fase), gruppo in dfn.groupby(["Dipendente", "Fase"]):
+        inizio_pendente = None
+        for _, riga in gruppo.sort_values("Timestamp").iterrows():
+            if pd.isna(riga["Timestamp"]):
+                continue
             if riga["Azione"] == "Inizio fase":
-                coda_inizio.append(riga["Timestamp"])
-            elif riga["Azione"] == "Fine fase":
-                inizio_ts = coda_inizio.pop(0) if coda_inizio else None
-                ore = None
-                if inizio_ts is not None and pd.notna(inizio_ts) and pd.notna(riga["Timestamp"]) and riga["Timestamp"] > inizio_ts:
-                    ore = round(indice_pause.ore_nette(dip, inizio_ts, riga["Timestamp"]), 2)
-                righe.append({
-                    "Dipendente": dip, "Area": mappa_aree.get(dip, "Unknown"), "Fase": fase, "Data": data_lavoro,
-                    "Inizio": inizio_ts.strftime("%H:%M") if inizio_ts is not None and pd.notna(inizio_ts) else "-",
-                    "Fine": riga["Timestamp"].strftime("%H:%M") if pd.notna(riga["Timestamp"]) else "-",
-                    "Ore": ore,
-                })
-        for inizio_ts in coda_inizio:  # "Inizio fase" senza un "Fine fase" corrispondente: fase ancora aperta
-            righe.append({
-                "Dipendente": dip, "Area": mappa_aree.get(dip, "Unknown"), "Fase": fase, "Data": data_lavoro,
-                "Inizio": inizio_ts.strftime("%H:%M") if pd.notna(inizio_ts) else "-",
-                "Fine": "(in corso)", "Ore": None,
-            })
+                if inizio_pendente is not None:
+                    _chiudi_automatico(dip, fase, inizio_pendente)
+                inizio_pendente = riga["Timestamp"]
+            elif inizio_pendente is not None:          # Fine fase
+                if riga["Timestamp"].date() == inizio_pendente.date():
+                    _riga(dip, fase, inizio_pendente, riga["Timestamp"] if riga["Timestamp"] > inizio_pendente else None)
+                else:                                   # arriva un altro giorno: quella di ieri è stata dimenticata
+                    _chiudi_automatico(dip, fase, inizio_pendente)
+                inizio_pendente = None
+        if inizio_pendente is not None:
+            if ((ora_attuale - inizio_pendente).total_seconds() / 3600 > TIMBRATURA_STALE_HOURS
+                    or indice_pause.uscita_dopo(dip, inizio_pendente) is not None):      # è già uscito: la fase non può essere ancora aperta
+                _chiudi_automatico(dip, fase, inizio_pendente)
+            else:
+                _riga(dip, fase, inizio_pendente, None)      # davvero ancora aperta: "(in corso)"
     if not righe:
         return pd.DataFrame(columns=colonne)
-    return pd.DataFrame(righe).sort_values(["Data", "Inizio"]).reset_index(drop=True)
+    return pd.DataFrame(righe)[colonne].sort_values(["Data", "Inizio"]).reset_index(drop=True)
 
 # --- FUNZIONI PIANIFICAZIONE / GANTT COMMESSE ---
 # Calcolano due Gantt per commessa (vedi render_pianificazione_commessa più avanti):
@@ -8221,7 +8243,7 @@ def get_costi_trasferte(df):
     trasferte["Costo_totale"] = (trasferte["Costo_alloggio"] + trasferte["Costo_trasporto"] + trasferte["Costo_personale"]).round(2)
     return trasferte[colonne]
 
-def _chiudi_timestamp_con_fallback(inizio_ts, fine_ts_reale, nome_dipendente, mappa_orario_fine):
+def _chiudi_timestamp_con_fallback(inizio_ts, fine_ts_reale, nome_dipendente, mappa_orario_fine, indice_pause=None):
     """Restituisce il timestamp di chiusura da usare per calcolare la durata di una
     sessione Inizio fase -> Fine fase: quello reale, se la chiusura è arrivata lo
     stesso giorno dell'apertura; altrimenti (Fine fase dimenticata: arrivata un
@@ -8233,6 +8255,12 @@ def _chiudi_timestamp_con_fallback(inizio_ts, fine_ts_reale, nome_dipendente, ma
     sua storia invece che giorno per giorno)."""
     if fine_ts_reale is not None and pd.notna(fine_ts_reale) and fine_ts_reale.date() == inizio_ts.date():
         return fine_ts_reale
+    # Fine fase dimenticata: se quel giorno c'è un'Uscita dopo l'inizio (timbrata, o approvata in seguito con una
+    # correzione di mancata timbratura) la fase finisce lì; solo senza uscita si usa l'orario di fine giornata abituale.
+    if indice_pause is not None:
+        uscita = indice_pause.uscita_dopo(nome_dipendente, inizio_ts)
+        if uscita is not None:
+            return uscita
     orario_fine = mappa_orario_fine.get(nome_dipendente) or DEFAULT_ORARIO_FINE_GIORNATA_TIME
     return datetime.datetime.combine(inizio_ts.date(), orario_fine)
 
@@ -8249,7 +8277,7 @@ def _sessioni_fase_con_fallback_dettaglio(gruppo_ordinato, nome_dipendente, mapp
     dettaglio_pendente = ""
 
     def _chiudi_con_fallback():
-        fine_fallback = _chiudi_timestamp_con_fallback(inizio_pendente, None, nome_dipendente, mappa_orario_fine)
+        fine_fallback = _chiudi_timestamp_con_fallback(inizio_pendente, None, nome_dipendente, mappa_orario_fine, indice_pause)
         if fine_fallback > inizio_pendente:
             ore = _ore_fra(indice_pause, nome_dipendente, inizio_pendente, fine_fallback)
             if ore > 0:
@@ -8265,7 +8293,7 @@ def _sessioni_fase_con_fallback_dettaglio(gruppo_ordinato, nome_dipendente, mapp
             dettaglio_valore = riga.get("Dettaglio Fase", "") if hasattr(riga, "get") else ""
             dettaglio_pendente = "" if pd.isna(dettaglio_valore) else str(dettaglio_valore)
         elif riga["Azione"] == "Fine fase" and inizio_pendente is not None:
-            fine_ts = _chiudi_timestamp_con_fallback(inizio_pendente, riga["Timestamp"], nome_dipendente, mappa_orario_fine)
+            fine_ts = _chiudi_timestamp_con_fallback(inizio_pendente, riga["Timestamp"], nome_dipendente, mappa_orario_fine, indice_pause)
             if fine_ts > inizio_pendente:
                 ore = _ore_fra(indice_pause, nome_dipendente, inizio_pendente, fine_ts)
                 if ore > 0:
@@ -8273,7 +8301,8 @@ def _sessioni_fase_con_fallback_dettaglio(gruppo_ordinato, nome_dipendente, mapp
             inizio_pendente = None
     if inizio_pendente is not None:
         ore_trascorse = (ora_attuale - inizio_pendente).total_seconds() / 3600
-        if ore_trascorse > TIMBRATURA_STALE_HOURS:
+        gia_uscito = indice_pause is not None and indice_pause.uscita_dopo(nome_dipendente, inizio_pendente) is not None
+        if ore_trascorse > TIMBRATURA_STALE_HOURS or gia_uscito:
             _chiudi_con_fallback()
     return sessioni
 
@@ -9266,8 +9295,11 @@ class IndicePauseFasi:
     def __init__(self, df_normalizzato, mappa_pause=None):
         self._mappa = get_users_pausa_pranzo_map() if mappa_pause is None else mappa_pause
         self._timbrate = {}  # (dipendente, data) -> [(inizio, fine), ...]
+        self._uscite = {}    # (dipendente, data) -> [timestamp di ogni Uscita, in ordine] (anche quelle approvate con una correzione)
         if df_normalizzato is None or df_normalizzato.empty:
             return
+        for (dip, data), gruppo in df_normalizzato[df_normalizzato["Azione"] == "Uscita"].groupby(["Dipendente", "Data"]):
+            self._uscite[(dip, data)] = sorted(t for t in gruppo["Timestamp"] if pd.notna(t))
         pause = df_normalizzato[df_normalizzato["Azione"].isin(["Inizio Pausa", "Fine Pausa"])]
         for (dip, data), gruppo in pause.groupby(["Dipendente", "Data"]):
             coda, coppie = [], []
@@ -9280,6 +9312,15 @@ class IndicePauseFasi:
                         coppie.append((inizio, r["Timestamp"]))
             if coppie:
                 self._timbrate[(dip, data)] = coppie
+
+    def uscita_dopo(self, dipendente, inizio):
+        """Prima Uscita del dipendente, nello stesso giorno, dopo 'inizio' (None se non c'è). Serve a chiudere
+        una fase rimasta aperta: se il dipendente è uscito (o l'uscita dimenticata è stata poi approvata con una
+        correzione), quella è l'ora in cui ha smesso di lavorare."""
+        for t in self._uscite.get((dipendente, inizio.date()), []):
+            if t > inizio:
+                return t
+        return None
 
     def secondi_pausa(self, dipendente, inizio, fine):
         """Secondi di pausa che cadono dentro l'intervallo [inizio, fine]."""
