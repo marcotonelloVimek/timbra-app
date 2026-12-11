@@ -2597,17 +2597,20 @@ _inject_stile_vimek()
 
 # Collegamento con l'app Collaudi (file collaudi_link.py accanto a Timbra.py). Se il file manca,
 # Timbra funziona esattamente come prima, senza la voce Collaudi.
+_ERRORI_LINK = {}
 try:
     import collaudi_link
-except Exception:  # noqa: BLE001
+except Exception as _e_link:  # noqa: BLE001
     collaudi_link = None
+    _ERRORI_LINK["collaudi_link.py"] = f"{type(_e_link).__name__}: {_e_link}"
 
 # Collegamento con l'app Ordini materiale (file ordini_link.py accanto a Timbra.py). Se il file manca,
 # Timbra funziona esattamente come prima, senza la voce Ordini materiale.
 try:
     import ordini_link
-except Exception:  # noqa: BLE001
+except Exception as _e_link:  # noqa: BLE001
     ordini_link = None
+    _ERRORI_LINK["ordini_link.py"] = f"{type(_e_link).__name__}: {_e_link}"
 
 EXPECTED_COLS = ["Data", "Dipendente", "Ora", "Azione", "Luogo", "Dettaglio Trasferta", "Commessa", "Fase", "Dettaglio Fase", "Ruolo"]
 REQUESTS_COLS = ["ID", "Dipendente", "Tipo", "Data_inizio", "Data_fine", "Ore_permesso", "Motivo", "Stato", "Data_richiesta", "Approvatore_Richiesto"]
@@ -11072,21 +11075,24 @@ else:
     else:
         disegna_menu_laterale(_blocchi_menu, menu_cat)
 
-    # --- Pagina Collaudi (app collegata): visibile a tutti, uguale per ogni ruolo ---
+    # --- Pagine collegate (Collaudi, Ordini materiale): visibili a tutti, uguali per ogni ruolo ---
+    # Prima si disegnano TUTTE le voci di menu, poi si apre la pagina attiva: altrimenti lo
+    # st.stop() della prima pagina impedisce di disegnare la voce della seconda.
+    if user_info["role"] == "admin" and _ERRORI_LINK:
+        for _nome_file, _errore in _ERRORI_LINK.items():
+            st.sidebar.warning(f"{_nome_file} non caricato: {_errore}")
     if collaudi_link is not None:
         collaudi_link.voce_menu(st.session_state.username)
-        if collaudi_link.pagina_attiva():
-            st.session_state["_ultima_pagina_vista"] = "Collaudi"
-            collaudi_link.render_pagina(user_info, st.session_state.username, db_connect)
-            st.stop()
-
-    # --- Pagina Ordini materiale (app collegata): visibile a tutti, uguale per ogni ruolo ---
     if ordini_link is not None:
         ordini_link.voce_menu(st.session_state.username)
-        if ordini_link.pagina_attiva():
-            st.session_state["_ultima_pagina_vista"] = "Ordini materiale"
-            ordini_link.render_pagina(user_info, st.session_state.username, db_connect)
-            st.stop()
+    if collaudi_link is not None and collaudi_link.pagina_attiva():
+        st.session_state["_ultima_pagina_vista"] = "Collaudi"
+        collaudi_link.render_pagina(user_info, st.session_state.username, db_connect)
+        st.stop()
+    if ordini_link is not None and ordini_link.pagina_attiva():
+        st.session_state["_ultima_pagina_vista"] = "Ordini materiale"
+        ordini_link.render_pagina(user_info, st.session_state.username, db_connect)
+        st.stop()
 
     # Le timbrature di tutti NON si caricano più qui, a ogni clic e per ogni pagina: la
     # pagina "Timbrature" personale non le usa (le sue servono solo quelle di oggi, vedi
