@@ -88,7 +88,8 @@ def carica_ordini() -> list[dict]:
             "COUNT(r.id) AS articoli, COALESCE(SUM(r.quantita), 0) AS pezzi "
             "FROM ordini o LEFT JOIN righe_ordine r ON r.ordine_id = o.id GROUP BY o.id")
     try:
-        rows = _query(base.format("o.arrivato_il, o.nota_arrivo,"))
+        rows = _query(base.format("o.arrivato_il, o.nota_arrivo, "
+                                  "COALESCE(SUM(MIN(COALESCE(r.qta_arrivata, 0), r.quantita)), 0) AS arrivati,"))
     except RuntimeError as e:  # archivio di Ordini non ancora aggiornato (senza data di arrivo)
         if "no such column" not in str(e).lower():
             raise
@@ -106,6 +107,11 @@ def carica_righe(ids: tuple[int, ...]) -> list[dict]:
     if not ids:
         return []
     elenco = ",".join(str(int(i)) for i in ids)
+    try:
+        return _query("SELECT ordine_id, gruppo, sezione, modello, codice, quantita, qta_arrivata, arrivato_il "
+                      f"FROM righe_ordine WHERE ordine_id IN ({elenco}) ORDER BY ordine_id, id")
+    except RuntimeError:  # archivio di Ordini senza gli arrivi per riga
+        pass
     try:
         return _query("SELECT ordine_id, gruppo, sezione, modello, codice, quantita FROM righe_ordine "
                       f"WHERE ordine_id IN ({elenco}) ORDER BY ordine_id, id")
@@ -178,8 +184,15 @@ def _badge(stato: str) -> str:
             f'font-weight:700;font-size:.9rem">{stato or "Bozza"}</span>')
 
 
-# avanzamento di un ordine: bozza 0, inviato 1/3, ricevuto in parte 2/3, ricevuto tutto
+# avanzamento di un ordine: bozza 0, inviato 1/3, poi i pezzi arrivati (segnati riga per riga dal magazzino)
 _PESO = {"Bozza": 0.0, "Inviato": 1 / 3, "Ricevuto parziale": 2 / 3, "Ricevuto": 1.0}
+
+
+def _avanzamento(o: dict) -> float:
+    pezzi = int(o.get("pezzi") or 0)
+    if o.get("arrivati") is None or o["stato"] in ("Bozza", "Annullato") or not pezzi:
+        return _PESO.get(o["stato"], 0.0)  # archivio senza arrivi per riga
+    return 1 / 3 + 2 / 3 * min(int(o["arrivati"] or 0), pezzi) / pezzi
 
 
 def _riassunto(ordini: list[dict]) -> dict:
@@ -190,7 +203,7 @@ def _riassunto(ordini: list[dict]) -> dict:
          "ricevuti": sum(1 for o in vivi if o["stato"] == "Ricevuto"),
          "ultimo": max((o["modificato_il"] for o in ordini), default="")}
     # avanzamento pesato sui pezzi: un ordine grosso conta più di uno piccolo
-    R["pct"] = round(sum(_PESO.get(o["stato"], 0) * int(o["pezzi"] or 0) for o in vivi) / pezzi * 100) if pezzi else 0
+    R["pct"] = round(sum(_avanzamento(o) * int(o["pezzi"] or 0) for o in vivi) / pezzi * 100) if pezzi else 0
     if not vivi:
         R["ordinato"], R["stato"] = "—", ("Annullato" if ordini else "")
     elif R["bozze"]:
@@ -198,8 +211,9 @@ def _riassunto(ordini: list[dict]) -> dict:
         R["stato"] = f"Da inviare ({R['bozze']} di {len(vivi)} in bozza)"
     else:
         R["ordinato"] = "✅ Sì"
+        parziali = sum(1 for o in vivi if o["stato"] == "Ricevuto parziale")
         R["stato"] = "Ricevuto" if R["ricevuti"] == len(vivi) else \
-            f"In arrivo ({R['ricevuti']} di {len(vivi)} ricevuti)" if R["ricevuti"] else "Inviato, in attesa"
+            f"In arrivo ({R['ricevuti']} di {len(vivi)} ricevuti)" if R["ricevuti"] or parziali else "Inviato, in attesa"
     return R
 
 
@@ -218,7 +232,7 @@ def render_pagina(user_info: dict, username: str, db_connect):
     scrive = puo_scrivere(user_info)
     magazzino = " ".join(str(user_info.get("area") or "").lower().split()) in {a.lower() for a in AREE_STATO}
     st.caption("Puoi creare gli ordini dalla lista utenze della commessa." if scrive else
-               "Puoi segnare l'arrivo del materiale in sede da «Apri ordine» (gli ordini li fanno "
+               "Da «Apri ordine» segni, riga per riga, il materiale arrivato in sede (gli ordini li fanno "
                + ", ".join(AREE_SCRITTURA) + ")." if magazzino else
                "Consultazione: gli ordini li fanno " + ", ".join(AREE_SCRITTURA) + ".")
     if not configurato():
@@ -318,10 +332,11 @@ def render_pagina(user_info: dict, username: str, db_connect):
             a.markdown(f"**Ordine #{o['id']}** · {o['articoli']} articoli, {o['pezzi']} pezzi  \n"
                        f"<span style='color:#5a6b7d'>{o['richiedente'] or ''}"
                        f"{' · ' + o['note'] if o['note'] else ''}</span>", unsafe_allow_html=True)
-            pct = round(_PESO.get(o["stato"], 0) * 100)
-            b.progress(pct / 100, text=f"{pct}% · modificato {o['modificato_il']}")
-            b.markdown(_badge(o["stato"]) + (f"<span style='color:#5a6b7d'> arrivato in sede il "
-                                             f"{o['arrivato_il']}{' · ' + o['nota_arrivo'] if o['nota_arrivo'] else ''}"
+            pct = round(_avanzamento(o) * 100)
+            arr = f" · arrivati {o['arrivati']} di {o['pezzi']} pezzi" if o.get("arrivati") is not None \
+                and o["stato"] in ("Inviato", "Ricevuto parziale", "Ricevuto") else ""
+            b.progress(pct / 100, text=f"{pct}%{arr} · modificato {o['modificato_il']}")
+            b.markdown(_badge(o["stato"]) + (f"<span style='color:#5a6b7d'> arrivato tutto il {o['arrivato_il']}"
                                              "</span>" if o["arrivato_il"] else ""), unsafe_allow_html=True)
             if url_app:
                 cc.link_button("Apri ordine", link_ordini(username, p="storico", commessa=n), use_container_width=True)
@@ -331,6 +346,9 @@ def render_pagina(user_info: dict, username: str, db_connect):
                     st.dataframe(pd.DataFrame(_per_gruppo(mat)), hide_index=True, use_container_width=True)
                     st.dataframe(pd.DataFrame([{"Gruppo": r.get("gruppo") or r.get("sezione") or "",
                                                 "Modello": r.get("modello", ""), "Codice": r.get("codice", ""),
-                                                "Qtà": r.get("quantita", 0)} for r in mat]),
+                                                "Qtà": r.get("quantita", 0),
+                                                **({"Arrivati": r.get("qta_arrivata") or 0,
+                                                    "Arrivato il": r.get("arrivato_il") or ""}
+                                                   if "qta_arrivata" in r else {})} for r in mat]),
                                  hide_index=True, use_container_width=True, height=min(420, 38 + 35 * len(mat)))
     st.caption("I dati si aggiornano ogni minuto.")
