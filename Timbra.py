@@ -2602,6 +2602,13 @@ try:
 except Exception:  # noqa: BLE001
     collaudi_link = None
 
+# Collegamento con l'app Ordini materiale (file ordini_link.py accanto a Timbra.py). Se il file manca,
+# Timbra funziona esattamente come prima, senza la voce Ordini materiale.
+try:
+    import ordini_link
+except Exception:  # noqa: BLE001
+    ordini_link = None
+
 EXPECTED_COLS = ["Data", "Dipendente", "Ora", "Azione", "Luogo", "Dettaglio Trasferta", "Commessa", "Fase", "Dettaglio Fase", "Ruolo"]
 REQUESTS_COLS = ["ID", "Dipendente", "Tipo", "Data_inizio", "Data_fine", "Ore_permesso", "Motivo", "Stato", "Data_richiesta", "Approvatore_Richiesto"]
 
@@ -10584,6 +10591,8 @@ def vai_a_pagina(prefisso_menu, categoria, pagina=None, modalita=None):
     proprio in quel momento."""
     if collaudi_link is not None:
         collaudi_link.lascia_pagina()   # si esce dalla pagina Collaudi
+    if ordini_link is not None:
+        ordini_link.lascia_pagina()     # si esce dalla pagina Ordini materiale
     if modalita is not None:
         st.session_state["resp_modalita"] = modalita
     st.session_state[f"{prefisso_menu}_categoria"] = categoria
@@ -10628,6 +10637,8 @@ def _scegli_voce_menu(prefisso_menu, categoria, pagina=None, modalita=None):
 def _voce_menu_laterale(contenitore, testo, chiave, attiva, args):
     if collaudi_link is not None and collaudi_link.pagina_attiva():
         attiva = False   # sulla pagina Collaudi nessun'altra voce è evidenziata
+    if ordini_link is not None and ordini_link.pagina_attiva():
+        attiva = False   # sulla pagina Ordini materiale nessun'altra voce è evidenziata
     contenitore.button(testo, key=f"navv_{chiave}", use_container_width=True,
                        type="primary" if attiva else "secondary", on_click=_scegli_voce_menu, args=args)
 
@@ -11067,6 +11078,14 @@ else:
         if collaudi_link.pagina_attiva():
             st.session_state["_ultima_pagina_vista"] = "Collaudi"
             collaudi_link.render_pagina(user_info, st.session_state.username, db_connect)
+            st.stop()
+
+    # --- Pagina Ordini materiale (app collegata): visibile a tutti, uguale per ogni ruolo ---
+    if ordini_link is not None:
+        ordini_link.voce_menu(st.session_state.username)
+        if ordini_link.pagina_attiva():
+            st.session_state["_ultima_pagina_vista"] = "Ordini materiale"
+            ordini_link.render_pagina(user_info, st.session_state.username, db_connect)
             st.stop()
 
     # Le timbrature di tutti NON si caricano più qui, a ogni clic e per ogni pagina: la
