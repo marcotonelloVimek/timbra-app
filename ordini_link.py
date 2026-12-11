@@ -28,7 +28,8 @@ import streamlit as st
 
 FLAG_PAGINA = "_pagina_ordini"
 FLAG_COLLAUDI = "_pagina_collaudi"  # quello di collaudi_link: una sola delle due pagine è aperta
-AREE_SCRITTURA = ["Ufficio Tecnico", "Automazione", "Acquisti"]  # chi fa gli ordini (oltre all'admin), diverso da Collaudi
+AREE_SCRITTURA = ["Ufficio Tecnico", "Automazione", "Acquisti"]
+AREE_STATO = ["Magazzino"]  # non fanno ordini, ma in Ordini segnano l'arrivo del materiale in sede  # chi fa gli ordini (oltre all'admin), diverso da Collaudi
 STATI = ["Bozza", "Inviato", "Ricevuto parziale", "Ricevuto", "Annullato"]
 
 
@@ -83,11 +84,18 @@ def _query(sql: str) -> list[dict]:
 
 @st.cache_data(ttl=60, show_spinner="Lettura degli ordini…")
 def carica_ordini() -> list[dict]:
-    rows = _query("SELECT o.id, o.commessa, o.impianto, o.richiedente, o.stato, o.note, o.creato_il, o.modificato_il, "
-                  "COUNT(r.id) AS articoli, COALESCE(SUM(r.quantita), 0) AS pezzi "
-                  "FROM ordini o LEFT JOIN righe_ordine r ON r.ordine_id = o.id GROUP BY o.id")
+    base = ("SELECT o.id, o.commessa, o.impianto, o.richiedente, o.stato, o.note, o.creato_il, o.modificato_il, {} "
+            "COUNT(r.id) AS articoli, COALESCE(SUM(r.quantita), 0) AS pezzi "
+            "FROM ordini o LEFT JOIN righe_ordine r ON r.ordine_id = o.id GROUP BY o.id")
+    try:
+        rows = _query(base.format("o.arrivato_il, o.nota_arrivo,"))
+    except RuntimeError as e:  # archivio di Ordini non ancora aggiornato (senza data di arrivo)
+        if "no such column" not in str(e).lower():
+            raise
+        rows = _query(base.format(""))
     for r in rows:
-        for k in ("commessa", "impianto", "richiedente", "stato", "note", "creato_il", "modificato_il"):
+        for k in ("commessa", "impianto", "richiedente", "stato", "note", "creato_il", "modificato_il",
+                  "arrivato_il", "nota_arrivo"):
             r[k] = r.get(k) or ""
     return rows
 
@@ -208,7 +216,10 @@ def _per_gruppo(righe: list[dict]) -> list[dict]:
 def render_pagina(user_info: dict, username: str, db_connect):
     st.subheader("📦 Ordini materiale")
     scrive = puo_scrivere(user_info)
+    magazzino = " ".join(str(user_info.get("area") or "").lower().split()) in {a.lower() for a in AREE_STATO}
     st.caption("Puoi creare gli ordini dalla lista utenze della commessa." if scrive else
+               "Puoi segnare l'arrivo del materiale in sede da «Apri ordine» (gli ordini li fanno "
+               + ", ".join(AREE_SCRITTURA) + ")." if magazzino else
                "Consultazione: gli ordini li fanno " + ", ".join(AREE_SCRITTURA) + ".")
     if not configurato():
         st.warning("Il collegamento con l'app Ordini materiale non è configurato: mancano ORDINI_DATABASE_URL e "
@@ -219,7 +230,17 @@ def render_pagina(user_info: dict, username: str, db_connect):
         st.link_button("Apri l'app Ordini materiale", url_app, type="primary")
     try:
         ordini = carica_ordini()
-    except (urllib.error.URLError, RuntimeError, KeyError, ValueError) as e:
+    except RuntimeError as e:
+        if "no such table" not in str(e).lower():
+            st.error(f"Non riesco a leggere gli ordini: {e}")
+            return
+        # database di Ordini ancora vuoto: le tabelle le crea l'app Ordini la prima volta che si apre
+        ordini = []
+        st.info("Nel database degli ordini non c'è ancora niente. Apri una volta l'app Ordini materiale: crea lei "
+                "l'archivio. Se l'hai già aperta, controlla che nei Secrets di Ordini ci sia [turso] con lo stesso "
+                "url e token messi qui in ORDINI_DATABASE_URL e ORDINI_AUTH_TOKEN (in Ordini, «Archivio e backup» "
+                "deve dire «Archivio su Turso»).")
+    except (urllib.error.URLError, KeyError, ValueError) as e:
         st.error(f"Non riesco a leggere gli ordini: {e}")
         return
     commesse = {c["nome"]: c for c in _commesse_timbra(db_connect)}
@@ -299,7 +320,9 @@ def render_pagina(user_info: dict, username: str, db_connect):
                        f"{' · ' + o['note'] if o['note'] else ''}</span>", unsafe_allow_html=True)
             pct = round(_PESO.get(o["stato"], 0) * 100)
             b.progress(pct / 100, text=f"{pct}% · modificato {o['modificato_il']}")
-            b.markdown(_badge(o["stato"]), unsafe_allow_html=True)
+            b.markdown(_badge(o["stato"]) + (f"<span style='color:#5a6b7d'> arrivato in sede il "
+                                             f"{o['arrivato_il']}{' · ' + o['nota_arrivo'] if o['nota_arrivo'] else ''}"
+                                             "</span>" if o["arrivato_il"] else ""), unsafe_allow_html=True)
             if url_app:
                 cc.link_button("Apri ordine", link_ordini(username, p="storico", commessa=n), use_container_width=True)
             mat = per_ordine.get(o["id"], [])
