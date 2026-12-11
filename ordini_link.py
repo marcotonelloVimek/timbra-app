@@ -28,7 +28,7 @@ import streamlit as st
 
 FLAG_PAGINA = "_pagina_ordini"
 FLAG_COLLAUDI = "_pagina_collaudi"  # quello di collaudi_link: una sola delle due pagine è aperta
-AREE_SCRITTURA = ["Automazione", "Ufficio Tecnico", "Produzione", "Service"]
+AREE_SCRITTURA = ["Ufficio Tecnico", "Automazione", "Acquisti"]  # chi fa gli ordini (oltre all'admin), diverso da Collaudi
 STATI = ["Bozza", "Inviato", "Ricevuto parziale", "Ricevuto", "Annullato"]
 
 
@@ -92,6 +92,20 @@ def carica_ordini() -> list[dict]:
     return rows
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def carica_righe(ids: tuple[int, ...]) -> list[dict]:
+    """Materiale degli ordini indicati (per il dettaglio di una commessa)."""
+    if not ids:
+        return []
+    elenco = ",".join(str(int(i)) for i in ids)
+    try:
+        return _query("SELECT ordine_id, gruppo, sezione, modello, codice, quantita FROM righe_ordine "
+                      f"WHERE ordine_id IN ({elenco}) ORDER BY ordine_id, id")
+    except RuntimeError:  # archivio di Ordini non ancora aggiornato (manca la colonna gruppo)
+        return _query("SELECT ordine_id, sezione, modello, codice, quantita FROM righe_ordine "
+                      f"WHERE ordine_id IN ({elenco}) ORDER BY ordine_id, id")
+
+
 # ------------------------------------------------------------------ collegamento firmato (come collaudi_link)
 def _token(username: str) -> str:
     dati = f"{username}|{int(time.time())}".encode()
@@ -150,19 +164,45 @@ def _commesse_timbra(db_connect) -> list[dict]:
 
 def _badge(stato: str) -> str:
     col = {"Bozza": ("#eef3f8", "#5f6b78"), "Inviato": ("#fbeed2", "#8d5b00"),
-           "Ricevuto parziale": ("#fbeed2", "#8d5b00"), "Ricevuto": ("#e0f2e7", "#1b7440"),
+           "Ricevuto parziale": ("#e6eefb", "#1f4e9c"), "Ricevuto": ("#e0f2e7", "#1b7440"),
            "Annullato": ("#fbe3df", "#b42318")}.get(stato, ("#eef3f8", "#5f6b78"))
     return (f'<span style="background:{col[0]};color:{col[1]};padding:3px 10px;border-radius:999px;'
             f'font-weight:700;font-size:.9rem">{stato or "Bozza"}</span>')
 
 
+# avanzamento di un ordine: bozza 0, inviato 1/3, ricevuto in parte 2/3, ricevuto tutto
+_PESO = {"Bozza": 0.0, "Inviato": 1 / 3, "Ricevuto parziale": 2 / 3, "Ricevuto": 1.0}
+
+
 def _riassunto(ordini: list[dict]) -> dict:
-    if not ordini:
-        return {"n": 0, "pezzi": 0, "stato": "", "ultimo": ""}
-    ult = max(ordini, key=lambda o: o["modificato_il"])
     vivi = [o for o in ordini if o["stato"] != "Annullato"]
-    return {"n": len(ordini), "pezzi": sum(int(o["pezzi"] or 0) for o in vivi), "stato": ult["stato"],
-            "ultimo": ult["modificato_il"]}
+    pezzi = sum(int(o["pezzi"] or 0) for o in vivi)
+    R = {"n": len(ordini), "vivi": len(vivi), "articoli": sum(int(o["articoli"] or 0) for o in vivi), "pezzi": pezzi,
+         "bozze": sum(1 for o in vivi if o["stato"] == "Bozza"),
+         "ricevuti": sum(1 for o in vivi if o["stato"] == "Ricevuto"),
+         "ultimo": max((o["modificato_il"] for o in ordini), default="")}
+    # avanzamento pesato sui pezzi: un ordine grosso conta più di uno piccolo
+    R["pct"] = round(sum(_PESO.get(o["stato"], 0) * int(o["pezzi"] or 0) for o in vivi) / pezzi * 100) if pezzi else 0
+    if not vivi:
+        R["ordinato"], R["stato"] = "—", ("Annullato" if ordini else "")
+    elif R["bozze"]:
+        R["ordinato"] = "❌ No"
+        R["stato"] = f"Da inviare ({R['bozze']} di {len(vivi)} in bozza)"
+    else:
+        R["ordinato"] = "✅ Sì"
+        R["stato"] = "Ricevuto" if R["ricevuti"] == len(vivi) else \
+            f"In arrivo ({R['ricevuti']} di {len(vivi)} ricevuti)" if R["ricevuti"] else "Inviato, in attesa"
+    return R
+
+
+def _per_gruppo(righe: list[dict]) -> list[dict]:
+    g: dict[str, dict] = {}
+    for r in righe:
+        k = r.get("gruppo") or r.get("sezione") or "Altro"
+        x = g.setdefault(k, {"Gruppo": k, "Articoli": 0, "Pezzi": 0})
+        x["Articoli"] += 1
+        x["Pezzi"] += int(r.get("quantita") or 0)
+    return list(g.values())
 
 
 def render_pagina(user_info: dict, username: str, db_connect):
@@ -188,13 +228,14 @@ def render_pagina(user_info: dict, username: str, db_connect):
         per_commessa.setdefault(o["commessa"], []).append(o)
     nomi = sorted(set(commesse) | set(per_commessa), key=lambda x: str(x), reverse=True)
     R = {n: _riassunto(per_commessa.get(n, [])) for n in nomi}
+    con = [n for n in nomi if R[n]["n"]]
 
     m = st.columns(5)
-    m[0].metric("Commesse con ordini", sum(1 for n in nomi if R[n]["n"]))
-    m[1].metric("Ordini", len(ordini))
-    m[2].metric("In bozza", sum(1 for o in ordini if o["stato"] == "Bozza"))
-    m[3].metric("Inviati", sum(1 for o in ordini if o["stato"] in ("Inviato", "Ricevuto parziale")))
-    m[4].metric("Ricevuti", sum(1 for o in ordini if o["stato"] == "Ricevuto"))
+    m[0].metric("Commesse con ordini", len(con))
+    m[1].metric("Materiale tutto ordinato", sum(1 for n in con if R[n]["ordinato"] == "✅ Sì"))
+    m[2].metric("Ordini da inviare", sum(R[n]["bozze"] for n in con))
+    m[3].metric("Commesse con materiale arrivato", sum(1 for n in con if R[n]["stato"] == "Ricevuto"))
+    m[4].metric("Pezzi ordinati", sum(R[n]["pezzi"] for n in con))
 
     f = st.columns([3, 1.4])
     q = f[0].text_input("Cerca commessa", placeholder="Commessa o cliente", label_visibility="collapsed",
@@ -210,10 +251,14 @@ def render_pagina(user_info: dict, username: str, db_connect):
         "Commessa": n,
         "Cliente": commesse.get(n, {}).get("cliente") or per_commessa.get(n, [{}])[0].get("impianto", ""),
         "Impianto": commesse.get(n, {}).get("tipologia", ""),
-        "Ordini": R[n]["n"], "Pezzi": R[n]["pezzi"], "Stato ultimo ordine": R[n]["stato"],
+        "Ordini": R[n]["n"], "Materiale ordinato": R[n]["ordinato"], "Avanzamento": R[n]["pct"],
+        "Articoli": R[n]["articoli"], "Pezzi": R[n]["pezzi"], "Stato": R[n]["stato"],
         "Ultima modifica": R[n]["ultimo"],
     } for n in vis])
-    st.dataframe(df, hide_index=True, use_container_width=True, height=min(560, 38 + 35 * len(df)))
+    st.dataframe(df, hide_index=True, use_container_width=True, height=min(560, 38 + 35 * len(df)),
+                 column_config={"Avanzamento": st.column_config.ProgressColumn(
+                     "Avanzamento", min_value=0, max_value=100, format="%d%%",
+                     help="Bozza 0% · inviato 33% · ricevuto in parte 67% · ricevuto 100%, pesato sui pezzi")})
 
     st.markdown("#### Dettaglio commessa")
     n = st.selectbox("Commessa", vis, key="ord_sel",
@@ -230,14 +275,39 @@ def render_pagina(user_info: dict, username: str, db_connect):
         st.info("Questa commessa non ha ancora ordini di materiale." +
                 (" Crealo caricando la lista utenze." if scrive else ""))
         return
+    try:
+        righe = carica_righe(tuple(o["id"] for o in ords))
+    except (urllib.error.URLError, RuntimeError, KeyError, ValueError) as e:
+        righe = []
+        st.warning(f"Non riesco a leggere il materiale degli ordini: {e}")
+    per_ordine: dict[int, list] = {}
+    for r in righe:
+        per_ordine.setdefault(r["ordine_id"], []).append(r)
+
+    # riepilogo del materiale di tutta la commessa (ordini non annullati)
+    validi = {o["id"] for o in ords if o["stato"] != "Annullato"}
+    tot = _per_gruppo([r for r in righe if r["ordine_id"] in validi])
+    if tot:
+        with st.expander(f"Materiale della commessa per gruppo · {R[n]['pezzi']} pezzi", expanded=True):
+            st.dataframe(pd.DataFrame(tot), hide_index=True, use_container_width=True, height=38 + 35 * len(tot))
+
     for o in ords:
         with st.container(border=True):
             a, b, cc = st.columns([3, 2, 1.3])
             a.markdown(f"**Ordine #{o['id']}** · {o['articoli']} articoli, {o['pezzi']} pezzi  \n"
                        f"<span style='color:#5a6b7d'>{o['richiedente'] or ''}"
                        f"{' · ' + o['note'] if o['note'] else ''}</span>", unsafe_allow_html=True)
-            b.markdown(_badge(o["stato"]) + f"<br><span style='color:#5a6b7d;font-size:.85rem'>creato {o['creato_il']}"
-                       f" · modificato {o['modificato_il']}</span>", unsafe_allow_html=True)
+            pct = round(_PESO.get(o["stato"], 0) * 100)
+            b.progress(pct / 100, text=f"{pct}% · modificato {o['modificato_il']}")
+            b.markdown(_badge(o["stato"]), unsafe_allow_html=True)
             if url_app:
                 cc.link_button("Apri ordine", link_ordini(username, p="storico", commessa=n), use_container_width=True)
+            mat = per_ordine.get(o["id"], [])
+            if mat:
+                with st.expander("Materiale dell'ordine"):
+                    st.dataframe(pd.DataFrame(_per_gruppo(mat)), hide_index=True, use_container_width=True)
+                    st.dataframe(pd.DataFrame([{"Gruppo": r.get("gruppo") or r.get("sezione") or "",
+                                                "Modello": r.get("modello", ""), "Codice": r.get("codice", ""),
+                                                "Qtà": r.get("quantita", 0)} for r in mat]),
+                                 hide_index=True, use_container_width=True, height=min(420, 38 + 35 * len(mat)))
     st.caption("I dati si aggiornano ogni minuto.")
